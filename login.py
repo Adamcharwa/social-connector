@@ -39,7 +39,11 @@ out = Path("sessions") / f"{platform}.json"
 out.parent.mkdir(exist_ok=True)
 
 with sync_playwright() as p:
-    browser = p.chromium.launch(headless=False)
+    # Prefer the regular Google Chrome app (some sites refuse "Chrome for Testing").
+    try:
+        browser = p.chromium.launch(channel="chrome", headless=False)
+    except Exception:
+        browser = p.chromium.launch(headless=False)
     context = browser.new_context(viewport={"width": 1280, "height": 900})
     context.new_page().goto(PLATFORMS[platform])
     print(f"Log in to {platform} in the test browser window. Waiting (up to 10 minutes)...")
