@@ -1,0 +1,2 @@
+mcp[cli]==1.30.0
+playwright==1.55.0

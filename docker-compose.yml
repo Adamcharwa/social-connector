@@ -1,0 +1,21 @@
+services:
+  connector:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./sessions:/app/sessions
+    shm_size: 1gb
+
+  # Caddy gets a free HTTPS certificate for your domain automatically.
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    command: caddy reverse-proxy --from ${DOMAIN} --to connector:8000
+    env_file: .env
+    volumes:
+      - caddy_data:/data
+
+volumes:
+  caddy_data:

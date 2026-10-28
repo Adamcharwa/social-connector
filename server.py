@@ -1,0 +1,277 @@
+"""
+Social Connector — a remote MCP server that gives Claude a cloud browser
+logged into your Facebook, Instagram, X, LinkedIn and Reddit accounts.
+
+Claude drives it like Chrome access (open, read, click, type, screenshot),
+but the browser runs on your server, so it works from the Claude phone app.
+"""
+
+import asyncio
+import json
+import os
+import random
+import tempfile
+import urllib.request
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.transport_security import TransportSecuritySettings
+from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+
+SECRET = os.environ.get("CONNECTOR_SECRET", "")
+if len(SECRET) < 24:
+    raise SystemExit("Set CONNECTOR_SECRET to a random string of 24+ characters.")
+
+SESSIONS_DIR = Path(os.environ.get("SESSIONS_DIR", "sessions"))
+SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+
+PLATFORMS = {
+    "facebook": "https://www.facebook.com/",
+    "instagram": "https://www.instagram.com/",
+    "x": "https://x.com/home",
+    "linkedin": "https://www.linkedin.com/feed/",
+    "reddit": "https://www.reddit.com/",
+}
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+
+mcp = FastMCP(
+    "social-connector",
+    host="0.0.0.0",
+    port=int(os.environ.get("PORT", "8000")),
+    # The secret in the URL path is the password for this connector.
+    streamable_http_path=f"/{SECRET}/mcp",
+    stateless_http=True,
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+_pw = None
+_browser: Browser | None = None
+_contexts: dict[str, BrowserContext] = {}
+_pages: dict[str, Page] = {}
+_lock = asyncio.Lock()
+
+
+def _check(platform: str) -> str:
+    platform = platform.lower().strip()
+    if platform not in PLATFORMS:
+        raise ValueError(f"Unknown platform '{platform}'. Use one of: {', '.join(PLATFORMS)}")
+    return platform
+
+
+async def _page(platform: str) -> Page:
+    global _pw, _browser
+    if _browser is None:
+        _pw = await async_playwright().start()
+        _browser = await _pw.chromium.launch(
+            headless=True, executable_path=os.environ.get("CHROME_PATH") or None, args=["--disable-blink-features=AutomationControlled"]
+        )
+    if platform not in _contexts:
+        state = SESSIONS_DIR / f"{platform}.json"
+        _contexts[platform] = await _browser.new_context(
+            storage_state=str(state) if state.exists() else None,
+            user_agent=USER_AGENT,
+            viewport={"width": 1280, "height": 900},
+            locale="en-US",
+        )
+    if platform not in _pages or _pages[platform].is_closed():
+        _pages[platform] = await _contexts[platform].new_page()
+    return _pages[platform]
+
+
+async def _save(platform: str) -> None:
+    # Keep refreshed cookies so logins survive restarts.
+    await _contexts[platform].storage_state(path=str(SESSIONS_DIR / f"{platform}.json"))
+
+
+async def _human_pause(lo: float = 0.6, hi: float = 1.8) -> None:
+    await asyncio.sleep(random.uniform(lo, hi))
+
+
+async def _settle(page: Page) -> None:
+    try:
+        await page.wait_for_load_state("networkidle", timeout=6000)
+    except Exception:
+        pass
+
+
+SNAPSHOT_JS = """
+(max) => {
+  const sel = 'a[href], button, input, textarea, select, [role=button], [role=link],'
+            + '[role=textbox], [role=tab], [role=menuitem], [contenteditable=true]';
+  const out = [];
+  document.querySelectorAll('[data-mcp-ref]').forEach(e => e.removeAttribute('data-mcp-ref'));
+  let n = 0;
+  for (const el of document.querySelectorAll(sel)) {
+    const r = el.getBoundingClientRect();
+    const st = getComputedStyle(el);
+    if (r.width < 2 || r.height < 2 || st.visibility === 'hidden' || st.display === 'none') continue;
+    if (r.bottom < 0 || r.top > innerHeight * 2) continue;
+    const label = (el.getAttribute('aria-label') || el.innerText || el.value ||
+                   el.getAttribute('placeholder') || el.getAttribute('title') ||
+                   el.getAttribute('alt') || '').trim().replace(/\\s+/g, ' ').slice(0, 90);
+    const role = el.getAttribute('role') || (el.isContentEditable ? 'editor' : el.tagName.toLowerCase());
+    if (!label && !['input', 'textarea', 'editor', 'textbox'].includes(role)) continue;
+    n += 1;
+    el.setAttribute('data-mcp-ref', String(n));
+    out.push(`[${n}] ${role}: ${label}`);
+    if (n >= max) break;
+  }
+  return out.join('\\n');
+}
+"""
+
+
+async def _snapshot(page: Page, max_items: int = 150) -> str:
+    items = await page.evaluate(SNAPSHOT_JS, max_items)
+    return f"URL: {page.url}\nTitle: {await page.title()}\n\nClickable/typeable elements:\n{items}"
+
+
+@mcp.tool()
+async def list_platforms() -> str:
+    """Show supported platforms and whether a saved login session exists for each."""
+    lines = []
+    for p in PLATFORMS:
+        saved = (SESSIONS_DIR / f"{p}.json").exists()
+        lines.append(f"{p}: {'session saved' if saved else 'NOT logged in'}")
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def open_page(platform: str, url: str = "") -> str:
+    """Open a URL (or the platform's home feed if url is empty) in that platform's
+    logged-in browser tab. Returns the list of clickable elements with [ref] numbers."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        await page.goto(url or PLATFORMS[platform], wait_until="domcontentloaded")
+        await _settle(page)
+        await _save(platform)
+        return await _snapshot(page)
+
+
+@mcp.tool()
+async def snapshot(platform: str) -> str:
+    """List the current page's clickable/typeable elements with [ref] numbers.
+    Call this again after the page changes; refs are only valid for the latest snapshot."""
+    platform = _check(platform)
+    async with _lock:
+        return await _snapshot(await _page(platform))
+
+
+@mcp.tool()
+async def read_page(platform: str, max_chars: int = 8000) -> str:
+    """Return the visible text of the current page (posts, comments, DMs, profiles)."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        text = await page.inner_text("body")
+        return f"URL: {page.url}\n\n{text[:max_chars]}"
+
+
+@mcp.tool()
+async def click(platform: str, ref: int) -> str:
+    """Click the element with the given [ref] number from the latest snapshot."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        await _human_pause()
+        await page.locator(f'[data-mcp-ref="{ref}"]').first.click(timeout=10000)
+        await _settle(page)
+        await _save(platform)
+        return await _snapshot(page)
+
+
+@mcp.tool()
+async def type_text(platform: str, ref: int, text: str, press_enter: bool = False) -> str:
+    """Type text into the input/editor with the given [ref] number, at human speed."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        el = page.locator(f'[data-mcp-ref="{ref}"]').first
+        await el.click(timeout=10000)
+        await _human_pause(0.3, 0.8)
+        await page.keyboard.type(text, delay=random.randint(25, 70))
+        if press_enter:
+            await _human_pause(0.3, 0.8)
+            await page.keyboard.press("Enter")
+            await _settle(page)
+        await _save(platform)
+        return await _snapshot(page)
+
+
+@mcp.tool()
+async def press_key(platform: str, key: str) -> str:
+    """Press a keyboard key, e.g. Enter, Escape, Tab, PageDown, Control+Enter."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        await page.keyboard.press(key)
+        await _settle(page)
+        return await _snapshot(page)
+
+
+@mcp.tool()
+async def scroll(platform: str, direction: str = "down", screens: int = 1) -> str:
+    """Scroll the page up or down by a number of screens to load more posts."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        dy = 850 * max(1, min(screens, 10)) * (-1 if direction == "up" else 1)
+        await page.mouse.wheel(0, dy)
+        await _human_pause(1.0, 2.0)
+        return await _snapshot(page)
+
+
+@mcp.tool()
+async def upload_image(platform: str, ref: int, image_url: str) -> str:
+    """Download an image from image_url and attach it to the file input with [ref]
+    (needed for Instagram posts and image posts on other platforms). If the upload
+    button is not a file input, click it first and snapshot again to find the input."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        suffix = Path(image_url.split("?")[0]).suffix or ".jpg"
+        tmp = Path(tempfile.mkstemp(suffix=suffix)[1])
+        await asyncio.to_thread(urllib.request.urlretrieve, image_url, tmp)
+        try:
+            el = page.locator(f'[data-mcp-ref="{ref}"]').first
+            if await el.evaluate("e => e.tagName === 'INPUT' && e.type === 'file'"):
+                await el.set_input_files(str(tmp))
+            else:
+                async with page.expect_file_chooser(timeout=10000) as fc:
+                    await el.click()
+                await (await fc.value).set_files(str(tmp))
+        finally:
+            tmp.unlink(missing_ok=True)
+        await _settle(page)
+        return await _snapshot(page)
+
+
+@mcp.tool()
+async def screenshot(platform: str) -> Image:
+    """Take a screenshot of the current page so you can see it."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        return Image(data=await page.screenshot(type="jpeg", quality=60), format="jpeg")
+
+
+@mcp.tool()
+async def logout_session(platform: str) -> str:
+    """Delete the saved login session for a platform."""
+    platform = _check(platform)
+    async with _lock:
+        if platform in _contexts:
+            await _contexts.pop(platform).close()
+            _pages.pop(platform, None)
+        (SESSIONS_DIR / f"{platform}.json").unlink(missing_ok=True)
+        return f"{platform} session deleted."
+
+
+if __name__ == "__main__":
+    print(json.dumps({"connector_path": f"/{SECRET}/mcp"}))
+    mcp.run(transport="streamable-http")
