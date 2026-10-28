@@ -25,21 +25,24 @@ Phone (Claude app) → Connector (aapka server) → Headless Chrome → FB/IG/X/
 
 ### Step 1: Server lein
 Koi bhi Linux VPS, kam az kam **2 GB RAM** (Hostinger, DigitalOcean, Contabo; ~$5–10/mahina).
-Ubuntu 24.04 chunein.
+Ubuntu 24.04+ chunein. Server par Nginx hona chahiye (Step 3).
 
 ### Step 2: Domain set karein
 Apne domain ke DNS mein ek **A record** banayein:
 `mcp.nuvxor.com` → aapke server ka IP
 
-### Step 3: Server par install karein
+### Step 3: Server par install karein (Nginx pehle se chal raha ho)
 ```bash
-curl -fsSL https://get.docker.com | sh
-git clone <aapka-repo> social-connector && cd social-connector
-cp .env.example .env
-openssl rand -hex 24     # yeh secret copy karein
-nano .env                # CONNECTOR_SECRET aur DOMAIN bharein
+cd ~/social-connector
+echo "CONNECTOR_SECRET=$(openssl rand -hex 24)" > .env && chmod 600 .env
 docker compose up -d --build
+cp deploy/nginx-mcp.conf /etc/nginx/sites-available/mcp.nuvxor.com
+ln -s /etc/nginx/sites-available/mcp.nuvxor.com /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+apt install -y certbot python3-certbot-nginx
+certbot --nginx -d mcp.nuvxor.com
 ```
+Connector sirf `127.0.0.1:8090` par chalta hai; bahar se sirf Nginx (HTTPS) ke zariye pohanch hoti hai.
 
 ### Step 4: Accounts login karein (laptop par, sirf ek dafa)
 ```bash
