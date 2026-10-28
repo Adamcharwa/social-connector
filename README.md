@@ -12,6 +12,7 @@ Phone (Claude app) → Connector (aapka server) → Headless Chrome → FB/IG/X/
 |---|---|
 | `list_platforms` | Kis platform mein login hai |
 | `open_page` | Feed, profile ya koi bhi URL kholna |
+| `search` | Posts, logon, pages, groups, communities ya jobs search karna |
 | `snapshot` | Page ke buttons/boxes ki list, [number] ke saath |
 | `read_page` | Page ka text padhna (posts, comments, DMs) |
 | `click` / `type_text` / `press_key` / `scroll` | Chrome jaisa control |

@@ -11,6 +11,7 @@ import json
 import os
 import random
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -151,6 +152,54 @@ async def open_page(platform: str, url: str = "") -> str:
         await _settle(page)
         await _save(platform)
         return await _snapshot(page)
+
+
+SEARCH_URLS = {
+    ("facebook", "posts"): "https://www.facebook.com/search/posts/?q={q}",
+    ("facebook", "people"): "https://www.facebook.com/search/people/?q={q}",
+    ("facebook", "pages"): "https://www.facebook.com/search/pages/?q={q}",
+    ("facebook", "groups"): "https://www.facebook.com/search/groups/?q={q}",
+    ("instagram", "posts"): "https://www.instagram.com/explore/search/keyword/?q={q}",
+    ("instagram", "people"): "https://www.instagram.com/explore/search/keyword/?q={q}",
+    ("instagram", "hashtag"): "https://www.instagram.com/explore/tags/{tag}/",
+    ("x", "posts"): "https://x.com/search?q={q}&f=live",
+    ("x", "top"): "https://x.com/search?q={q}&f=top",
+    ("x", "people"): "https://x.com/search?q={q}&f=user",
+    ("linkedin", "posts"): "https://www.linkedin.com/search/results/content/?keywords={q}&sortBy=%22date_posted%22",
+    ("linkedin", "people"): "https://www.linkedin.com/search/results/people/?keywords={q}",
+    ("linkedin", "companies"): "https://www.linkedin.com/search/results/companies/?keywords={q}",
+    ("linkedin", "jobs"): "https://www.linkedin.com/jobs/search/?keywords={q}",
+    ("reddit", "posts"): "https://www.reddit.com/search/?q={q}&sort=new",
+    ("reddit", "top"): "https://www.reddit.com/search/?q={q}&sort=top&t=week",
+    ("reddit", "communities"): "https://www.reddit.com/search/?q={q}&type=communities",
+    ("reddit", "people"): "https://www.reddit.com/search/?q={q}&type=users",
+}
+
+
+@mcp.tool()
+async def search(platform: str, query: str, kind: str = "posts", max_chars: int = 8000) -> str:
+    """Search a platform and return the visible results text.
+    kind options — facebook: posts, people, pages, groups; instagram: posts, people,
+    hashtag; x: posts (latest), top, people; linkedin: posts (latest), people,
+    companies, jobs; reddit: posts (new), top (this week), communities, people.
+    Use scroll + read_page afterwards for more results."""
+    platform = _check(platform)
+    template = SEARCH_URLS.get((platform, kind.lower().strip()))
+    if not template:
+        kinds = [k for p, k in SEARCH_URLS if p == platform]
+        raise ValueError(f"For {platform}, kind must be one of: {', '.join(kinds)}")
+    url = template.format(
+        q=urllib.parse.quote(query),
+        tag=urllib.parse.quote(query.lstrip("#").replace(" ", "")),
+    )
+    async with _lock:
+        page = await _page(platform)
+        await page.goto(url, wait_until="domcontentloaded")
+        await _settle(page)
+        await _human_pause(1.5, 3.0)
+        await _save(platform)
+        text = await page.inner_text("body")
+        return f"URL: {page.url}\n\n{text[:max_chars]}"
 
 
 @mcp.tool()
