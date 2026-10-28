@@ -202,6 +202,56 @@ async def search(platform: str, query: str, kind: str = "posts", max_chars: int 
         return f"URL: {page.url}\n\n{text[:max_chars]}"
 
 
+FACTS_JS = r"""
+() => {
+  const hrefs = [...document.querySelectorAll('a[href]')].map(a => a.href);
+  const uniq = xs => [...new Set(xs)];
+  const pick = re => uniq(hrefs.filter(h => re.test(h)));
+  const text = document.body ? document.body.innerText : '';
+  const scripts = [...document.scripts].map(s => s.src).filter(Boolean)
+    .concat([...document.querySelectorAll('iframe[src]')].map(f => f.src));
+  const widgetRe = /tawk|tidio|intercom|crisp|zendesk|zopim|freshchat|livechat|hubspot|drift|botpress|voiceflow|chatbase|landbot|manychat|wati|respond\.io|zoko|interakt|gallabox|chatwoot|olark|smartsupp|jivo|kommunicate|ada\.cx|elfsight|getbutton|joinchat|chaty|wa-widget|whatsapp-widget|dialogflow|chatgpt|openai|ai-?assistant|chatbot/i;
+  const globals = ['Tawk_API','Intercom','$crisp','tidioChatApi','zE','fcWidget','HubSpotConversations',
+    'botpressWebChat','voiceflow','chatbase','Landbot','LiveChatWidget','jivo_api','chatwootSDK','Kommunicate']
+    .filter(g => typeof window[g] !== 'undefined');
+  return {
+    title: document.title,
+    emails: uniq((text.match(/[\w.+-]+@[\w-]+\.[\w.-]+/g) || []).concat(pick(/^mailto:/i).map(h => h.slice(7).split('?')[0]))),
+    phones: uniq((text.match(/(?:\+?966|00966|0)\s?5\d[\d\s-]{7,9}|9200[\d\s-]{5,7}|8001[\d\s-]{6,8}/g) || [])
+      .concat(pick(/^tel:/i).map(h => decodeURIComponent(h.slice(4))))).map(s => s.replace(/\s+/g, ' ').trim()),
+    whatsapp: pick(/wa\.me|api\.whatsapp\.com|whatsapp\.com\/send/i),
+    instagram: pick(/instagram\.com/i), x: pick(/(twitter|x)\.com\//i), snapchat: pick(/snapchat\.com/i),
+    tiktok: pick(/tiktok\.com/i), linkedin: pick(/linkedin\.com/i), facebook: pick(/facebook\.com/i),
+    youtube: pick(/youtube\.com|youtu\.be/i), maps: pick(/google\.[a-z.]+\/maps|maps\.app\.goo\.gl|goo\.gl\/maps/i),
+    big_images: [...document.images].filter(i => i.naturalWidth >= 300).length,
+    chat_widgets: uniq(scripts.filter(s => widgetRe.test(s)).map(s => s.split('?')[0])).concat(globals),
+    fal_mentions: uniq((text.match(/(?:رخصة\s*فال|فال|FAL|ترخيص)[^\n]{0,40}/gi) || [])).slice(0, 5),
+    branch_mentions: uniq((text.match(/[^\n]{0,30}(?:فرع|فروع|branch|branches)[^\n]{0,40}/gi) || [])).slice(0, 8),
+  };
+}
+"""
+
+
+@mcp.tool()
+async def page_facts(platform: str, url: str) -> str:
+    """Open a business website and extract contact facts: emails, phones, WhatsApp links,
+    social profiles, Google Maps (branch) links, number of large images, FAL licence and
+    branch mentions, and any chat/chatbot widget scripts detected on the page."""
+    platform = _check(platform)
+    async with _lock:
+        page = await _page(platform)
+        await page.goto(url, wait_until="domcontentloaded")
+        await _settle(page)
+        # Scroll so lazy footers, images and chat widgets load.
+        for _ in range(4):
+            await page.mouse.wheel(0, 2500)
+            await asyncio.sleep(0.8)
+        await asyncio.sleep(3)
+        facts = await page.evaluate(FACTS_JS)
+        facts["url"] = page.url
+        return json.dumps(facts, ensure_ascii=False, indent=1)
+
+
 @mcp.tool()
 async def snapshot(platform: str) -> str:
     """List the current page's clickable/typeable elements with [ref] numbers.
