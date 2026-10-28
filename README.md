@@ -48,7 +48,7 @@ Connector sirf `127.0.0.1:8090` par chalta hai; bahar se sirf Nginx (HTTPS) ke z
 ### Step 4: Accounts login karein (laptop par, sirf ek dafa)
 ```bash
 pip install playwright && playwright install chromium
-python login.py linkedin     # browser khulega → login + OTP → terminal mein Enter
+python login.py linkedin     # test browser khulega → login + OTP → khud save ho kar band hoga
 python login.py x
 python login.py reddit
 python login.py facebook
