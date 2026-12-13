@@ -1,16 +1,16 @@
 """
-Social Connector — a remote MCP server that gives Claude a cloud browser
-logged into your Facebook, Instagram, X, LinkedIn and Reddit accounts.
+Social Connector: a self-hosted remote MCP server that gives Claude a cloud
+browser logged into your Facebook, Instagram, X, LinkedIn and Reddit accounts.
 
-Claude drives it like Chrome access (open, read, click, type, screenshot),
-but the browser runs on your server, so it works from the Claude phone app.
+Claude drives it like a regular browser (open, read, click, type, screenshot),
+but the browser runs on your server, so it also works from the Claude mobile app.
 """
 
 import asyncio
 import json
+import mimetypes
 import os
 import random
-import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -18,6 +18,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+from playwright.async_api import Error as PlaywrightError
 
 SECRET = os.environ.get("CONNECTOR_SECRET", "")
 if len(SECRET) < 24:
@@ -34,10 +35,15 @@ PLATFORMS = {
     "reddit": "https://www.reddit.com/",
 }
 
-USER_AGENT = (
+USER_AGENT = os.environ.get(
+    "USER_AGENT",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
 )
+
+MAX_CHARS_LIMIT = 50_000
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+NAV_TIMEOUT_MS = 45_000
 
 mcp = FastMCP(
     "social-connector",
@@ -59,16 +65,39 @@ _lock = asyncio.Lock()
 def _check(platform: str) -> str:
     platform = platform.lower().strip()
     if platform not in PLATFORMS:
-        raise ValueError(f"Unknown platform '{platform}'. Use one of: {', '.join(PLATFORMS)}")
+        raise ValueError(
+            f"Unknown platform '{platform}'. Use one of: {', '.join(PLATFORMS)}"
+        )
     return platform
+
+
+def _check_url(url: str) -> str:
+    """Allow only http(s) URLs, so file://, chrome:// and similar schemes can never
+    be used to read files on the server (such as the saved login sessions)."""
+    url = url.strip()
+    if urllib.parse.urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs are allowed.")
+    return url
+
+
+def _clamp_chars(max_chars: int) -> int:
+    return max(500, min(int(max_chars), MAX_CHARS_LIMIT))
 
 
 async def _page(platform: str) -> Page:
     global _pw, _browser
-    if _browser is None:
+    if _browser is not None and not _browser.is_connected():
+        # The browser crashed or was killed: start fresh instead of failing forever.
+        _browser = None
+        _contexts.clear()
+        _pages.clear()
+    if _pw is None:
         _pw = await async_playwright().start()
+    if _browser is None:
         _browser = await _pw.chromium.launch(
-            headless=True, executable_path=os.environ.get("CHROME_PATH") or None, args=["--disable-blink-features=AutomationControlled"]
+            headless=True,
+            executable_path=os.environ.get("CHROME_PATH") or None,
+            args=["--disable-blink-features=AutomationControlled"],
         )
     if platform not in _contexts:
         state = SESSIONS_DIR / f"{platform}.json"
@@ -79,13 +108,24 @@ async def _page(platform: str) -> Page:
             locale="en-US",
         )
     if platform not in _pages or _pages[platform].is_closed():
-        _pages[platform] = await _contexts[platform].new_page()
+        page = await _contexts[platform].new_page()
+        page.set_default_navigation_timeout(NAV_TIMEOUT_MS)
+        _pages[platform] = page
     return _pages[platform]
 
 
+async def _goto(page: Page, url: str) -> None:
+    await page.goto(_check_url(url), wait_until="domcontentloaded")
+    await _settle(page)
+
+
 async def _save(platform: str) -> None:
-    # Keep refreshed cookies so logins survive restarts.
-    await _contexts[platform].storage_state(path=str(SESSIONS_DIR / f"{platform}.json"))
+    # Keep refreshed cookies so logins survive restarts. Write to a temp file and
+    # rename, so a crash mid-write can never leave a corrupt session file behind.
+    final = SESSIONS_DIR / f"{platform}.json"
+    tmp = final.with_suffix(".json.tmp")
+    await _contexts[platform].storage_state(path=str(tmp))
+    os.replace(tmp, final)
 
 
 async def _human_pause(lo: float = 0.6, hi: float = 1.8) -> None:
@@ -95,8 +135,9 @@ async def _human_pause(lo: float = 0.6, hi: float = 1.8) -> None:
 async def _settle(page: Page) -> None:
     try:
         await page.wait_for_load_state("networkidle", timeout=6000)
-    except Exception:
-        pass
+    except PlaywrightError:
+        # Busy feeds never go fully idle; the DOM is already loaded, so carry on.
+        return
 
 
 SNAPSHOT_JS = """
@@ -148,8 +189,7 @@ async def open_page(platform: str, url: str = "") -> str:
     platform = _check(platform)
     async with _lock:
         page = await _page(platform)
-        await page.goto(url or PLATFORMS[platform], wait_until="domcontentloaded")
-        await _settle(page)
+        await _goto(page, url or PLATFORMS[platform])
         await _save(platform)
         return await _snapshot(page)
 
@@ -165,9 +205,18 @@ SEARCH_URLS = {
     ("x", "posts"): "https://x.com/search?q={q}&f=live",
     ("x", "top"): "https://x.com/search?q={q}&f=top",
     ("x", "people"): "https://x.com/search?q={q}&f=user",
-    ("linkedin", "posts"): "https://www.linkedin.com/search/results/content/?keywords={q}&sortBy=%22date_posted%22",
-    ("linkedin", "people"): "https://www.linkedin.com/search/results/people/?keywords={q}",
-    ("linkedin", "companies"): "https://www.linkedin.com/search/results/companies/?keywords={q}",
+    (
+        "linkedin",
+        "posts",
+    ): "https://www.linkedin.com/search/results/content/?keywords={q}&sortBy=%22date_posted%22",
+    (
+        "linkedin",
+        "people",
+    ): "https://www.linkedin.com/search/results/people/?keywords={q}",
+    (
+        "linkedin",
+        "companies",
+    ): "https://www.linkedin.com/search/results/companies/?keywords={q}",
     ("linkedin", "jobs"): "https://www.linkedin.com/jobs/search/?keywords={q}",
     ("reddit", "posts"): "https://www.reddit.com/search/?q={q}&sort=new",
     ("reddit", "top"): "https://www.reddit.com/search/?q={q}&sort=top&t=week",
@@ -177,29 +226,32 @@ SEARCH_URLS = {
 
 
 @mcp.tool()
-async def search(platform: str, query: str, kind: str = "posts", max_chars: int = 8000) -> str:
+async def search(
+    platform: str, query: str, kind: str = "posts", max_chars: int = 8000
+) -> str:
     """Search a platform and return the visible results text.
     kind options — facebook: posts, people, pages, groups; instagram: posts, people,
     hashtag; x: posts (latest), top, people; linkedin: posts (latest), people,
     companies, jobs; reddit: posts (new), top (this week), communities, people.
     Use scroll + read_page afterwards for more results."""
     platform = _check(platform)
+    if not query.strip():
+        raise ValueError("query must not be empty.")
     template = SEARCH_URLS.get((platform, kind.lower().strip()))
     if not template:
         kinds = [k for p, k in SEARCH_URLS if p == platform]
         raise ValueError(f"For {platform}, kind must be one of: {', '.join(kinds)}")
     url = template.format(
-        q=urllib.parse.quote(query),
-        tag=urllib.parse.quote(query.lstrip("#").replace(" ", "")),
+        q=urllib.parse.quote(query.strip()),
+        tag=urllib.parse.quote(query.strip().lstrip("#").replace(" ", "")),
     )
     async with _lock:
         page = await _page(platform)
-        await page.goto(url, wait_until="domcontentloaded")
-        await _settle(page)
+        await _goto(page, url)
         await _human_pause(1.5, 3.0)
         await _save(platform)
         text = await page.inner_text("body")
-        return f"URL: {page.url}\n\n{text[:max_chars]}"
+        return f"URL: {page.url}\n\n{text[: _clamp_chars(max_chars)]}"
 
 
 FACTS_JS = r"""
@@ -236,12 +288,12 @@ FACTS_JS = r"""
 async def page_facts(platform: str, url: str) -> str:
     """Open a business website and extract contact facts: emails, phones, WhatsApp links,
     social profiles, Google Maps (branch) links, number of large images, FAL licence and
-    branch mentions, and any chat/chatbot widget scripts detected on the page."""
+    branch mentions, and any chat/chatbot widget scripts detected on the page.
+    Phone and licence patterns are tuned for Saudi Arabia (+966, 9200, 8001, FAL)."""
     platform = _check(platform)
     async with _lock:
         page = await _page(platform)
-        await page.goto(url, wait_until="domcontentloaded")
-        await _settle(page)
+        await _goto(page, url)
         # Scroll so lazy footers, images and chat widgets load.
         for _ in range(4):
             await page.mouse.wheel(0, 2500)
@@ -268,7 +320,7 @@ async def read_page(platform: str, max_chars: int = 8000) -> str:
     async with _lock:
         page = await _page(platform)
         text = await page.inner_text("body")
-        return f"URL: {page.url}\n\n{text[:max_chars]}"
+        return f"URL: {page.url}\n\n{text[: _clamp_chars(max_chars)]}"
 
 
 @mcp.tool()
@@ -285,7 +337,9 @@ async def click(platform: str, ref: int) -> str:
 
 
 @mcp.tool()
-async def type_text(platform: str, ref: int, text: str, press_enter: bool = False) -> str:
+async def type_text(
+    platform: str, ref: int, text: str, press_enter: bool = False
+) -> str:
     """Type text into the input/editor with the given [ref] number, at human speed."""
     platform = _check(platform)
     async with _lock:
@@ -315,8 +369,11 @@ async def press_key(platform: str, key: str) -> str:
 
 @mcp.tool()
 async def scroll(platform: str, direction: str = "down", screens: int = 1) -> str:
-    """Scroll the page up or down by a number of screens to load more posts."""
+    """Scroll the page up or down by a number of screens (1-10) to load more posts."""
     platform = _check(platform)
+    direction = direction.lower().strip()
+    if direction not in ("up", "down"):
+        raise ValueError("direction must be 'up' or 'down'.")
     async with _lock:
         page = await _page(platform)
         dy = 850 * max(1, min(screens, 10)) * (-1 if direction == "up" else 1)
@@ -325,27 +382,49 @@ async def scroll(platform: str, direction: str = "down", screens: int = 1) -> st
         return await _snapshot(page)
 
 
+def _download(url: str) -> tuple[bytes, str]:
+    """Download url into memory with a timeout and a size cap.
+    Returns the bytes and the server's content type."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = resp.read(MAX_UPLOAD_BYTES + 1)
+        mime = resp.headers.get_content_type()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise ValueError(
+            f"Image is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB."
+        )
+    if not data:
+        raise ValueError("The image URL returned an empty file.")
+    return data, mime
+
+
 @mcp.tool()
 async def upload_image(platform: str, ref: int, image_url: str) -> str:
     """Download an image from image_url and attach it to the file input with [ref]
     (needed for Instagram posts and image posts on other platforms). If the upload
     button is not a file input, click it first and snapshot again to find the input."""
     platform = _check(platform)
+    image_url = _check_url(image_url)
+    data, mime = await asyncio.to_thread(_download, image_url)
+    suffix = (
+        Path(urllib.parse.urlsplit(image_url).path).suffix
+        or mimetypes.guess_extension(mime)
+        or ".jpg"
+    )
+    if not mime.startswith(("image/", "video/")):
+        mime = mimetypes.guess_type(f"x{suffix}")[0] or "image/jpeg"
+    # Hand the bytes to the browser directly. (A temp file deleted right after
+    # set_input_files can reach the site as an empty upload.)
+    payload = {"name": f"upload{suffix}", "mimeType": mime, "buffer": data}
     async with _lock:
         page = await _page(platform)
-        suffix = Path(image_url.split("?")[0]).suffix or ".jpg"
-        tmp = Path(tempfile.mkstemp(suffix=suffix)[1])
-        await asyncio.to_thread(urllib.request.urlretrieve, image_url, tmp)
-        try:
-            el = page.locator(f'[data-mcp-ref="{ref}"]').first
-            if await el.evaluate("e => e.tagName === 'INPUT' && e.type === 'file'"):
-                await el.set_input_files(str(tmp))
-            else:
-                async with page.expect_file_chooser(timeout=10000) as fc:
-                    await el.click()
-                await (await fc.value).set_files(str(tmp))
-        finally:
-            tmp.unlink(missing_ok=True)
+        el = page.locator(f'[data-mcp-ref="{ref}"]').first
+        if await el.evaluate("e => e.tagName === 'INPUT' && e.type === 'file'"):
+            await el.set_input_files(payload)
+        else:
+            async with page.expect_file_chooser(timeout=10000) as fc:
+                await el.click()
+            await (await fc.value).set_files(payload)
         await _settle(page)
         return await _snapshot(page)
 
@@ -372,5 +451,11 @@ async def logout_session(platform: str) -> str:
 
 
 if __name__ == "__main__":
-    print(json.dumps({"connector_path": f"/{SECRET}/mcp"}))
+    # Never print the full secret: container logs are often shared when debugging.
+    masked = f"{SECRET[:4]}…{SECRET[-4:]}"
+    print(
+        json.dumps(
+            {"connector_path": f"/{masked}/mcp", "note": "full secret is in .env"}
+        )
+    )
     mcp.run(transport="streamable-http")
